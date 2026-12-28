@@ -3,9 +3,11 @@ import asyncio
 import base64
 import io as buffers
 import json
+import os
 import secrets
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from threading import Lock
 
 import numpy as np
@@ -14,6 +16,7 @@ from server import PromptServer
 from PIL import Image
 from comfy_api.latest import io, ui
 
+from . import ollama_credentials as credentials
 from .nodes import ModelJutsuPlan, clips
 from .writer import Writer, WRITER_SAMPLING, check_names
 
@@ -28,21 +31,88 @@ def _take(ticket):
         return _TICKETS.pop(ticket, None)
 
 
-@PromptServer.instance.routes.post("/modeljutsu/ollama/key")
-async def _issue_ticket(request):
+def _local(request):
+    # Never make the Windows user's credentials available to network clients.
+    host = request.host.lower()
+    origin = request.headers.get("Origin")
+    try:
+        hostname = urlsplit("//" + host).hostname
+    except ValueError:
+        return False
+    return (request.remote in {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+            and hostname in {"localhost", "127.0.0.1", "::1"}
+            and (not origin or origin.lower() == f"{request.scheme}://{host}"))
+
+
+def _validate_key(key):
+    if not isinstance(key, str) or not 1 <= len(key) <= 1024 or not key.isascii() or not key.isprintable() or key.isspace():
+        raise web.HTTPBadRequest(text="Invalid Ollama API key format.")
+    return key
+
+
+async def _body(request):
     if request.content_type != "application/json":
         raise web.HTTPUnsupportedMediaType()
-    data = await request.json()
-    key = data.get("key") if isinstance(data, dict) else None
-    if not isinstance(key, str) or not 1 <= len(key) <= 1024 or not key.isascii() or not key.isprintable():
-        raise web.HTTPBadRequest(text="Invalid Ollama API key format.")
+    try:
+        data = await request.json()
+    except ValueError:
+        raise web.HTTPBadRequest() from None
+    if not isinstance(data, dict):
+        raise web.HTTPBadRequest()
+    return data
+
+
+def _reply(**data):
+    return web.json_response(data, headers={"Cache-Control": "no-store"})
+
+
+def _storage_error():
+    return web.HTTPServiceUnavailable(text="Windows Credential Manager unavailable. Enter a session key.")
+
+
+@PromptServer.instance.routes.post("/modeljutsu/ollama/credential")
+async def _credential(request):
+    if not _local(request):
+        raise web.HTTPForbidden()
+    data = await _body(request)
+    action = data.get("action")
+    if action not in ("status", "save", "clear"):
+        raise web.HTTPBadRequest()
+    if action != "status" and not credentials.AVAILABLE:
+        raise _storage_error()
+    try:
+        if action == "save":
+            credentials.save_key(_validate_key(data.get("key")))
+        elif action == "clear":
+            credentials.clear_key()
+        saved = bool(credentials.read_key())
+    except (OSError, ValueError):
+        raise _storage_error() from None
+    return _reply(available=credentials.AVAILABLE, saved=saved,
+                  environment=bool(os.environ.get("OLLAMA_API_KEY", "").strip()))
+
+
+@PromptServer.instance.routes.post("/modeljutsu/ollama/key")
+async def _issue_ticket(request):
+    data = await _body(request)
+    key = data.get("key")
+    if not key and data.get("use_saved") is True:
+        if not _local(request):
+            raise web.HTTPForbidden()
+        try:
+            key = credentials.read_key() or os.environ.get("OLLAMA_API_KEY", "").strip()
+        except (OSError, ValueError):
+            raise _storage_error() from None
+        if not key:
+            raise web.HTTPBadRequest(text="Enter an Ollama API key on the node.")
+    key = _validate_key(key)
     ticket = secrets.token_urlsafe(32)
     with _LOCK:
         if len(_TICKETS) >= 256:
             raise web.HTTPTooManyRequests()
         _TICKETS[ticket] = key
     asyncio.get_running_loop().call_later(3600, _take, ticket)
-    return web.json_response({"ticket": ticket}, headers={"Cache-Control": "no-store"})
+    return _reply(ticket=ticket)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -128,15 +198,15 @@ class ModelJutsuPlanOllama(ModelJutsuPlan):
         schema = ModelJutsuPlan.define_schema()
         schema.node_id = "ModelJutsuPlanOllama"
         schema.display_name = "Prompt Maker H3 Ollama"
-        schema.description = ("Uses Ollama Cloud with the API key entered on this node. Sends photos, sampled video frames, "
-                              "instructions and any transcript to Ollama when prompt maker is on.")
+        schema.description = ("Writes H3 prompts with an Ollama Cloud vision model. Sends photos, sampled frames, "
+                              "instructions and any transcript to Ollama. H3 rendering stays local.")
         schema.inputs = [item for item in schema.inputs if item.id != "writer"]
         schema.inputs.append(io.String.Input(
             "cloud_model", default="gemma4:31b-cloud",
             tooltip="Ollama Cloud model name. Choose a model that accepts text and images."))
         schema.inputs.append(io.Custom("MODELJUTSU_OLLAMA_KEY").Input(
             "api_key", optional=True, extra_dict={"socketless": True},
-            tooltip="Ollama API key for this node. Enter again after reopening the workflow."))
+            tooltip="Use a session key, a saved Windows credential or OLLAMA_API_KEY. Keys stay out of workflow files."))
         return schema
 
     @classmethod
